@@ -1,13 +1,33 @@
-// Usage: PLANNER_PASSWORD='...' node scripts/encrypt-data.mjs <program.json> assets/data.enc.json
+// Usage:
+//   PLANNER_PASSWORD='...' [SYNC_TOKEN='github_pat_...'] \
+//     node scripts/encrypt-data.mjs <program.json> assets/data.enc.json <secrets.json>
+//
+// secrets.json lives outside the repo. It holds the stable stateKey (encrypts the user's
+// selections/notes, so it must survive password changes) and the sync settings.
+// It is created on first run; SYNC_TOKEN, when given, is stored into it.
 import { webcrypto as crypto } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 
-const [, , input, output] = process.argv;
+const [, , input, output, secretsPath] = process.argv;
 const password = process.env.PLANNER_PASSWORD;
-if (!password || !input || !output) {
-  console.error("Usage: PLANNER_PASSWORD='...' node scripts/encrypt-data.mjs <program.json> <out.enc.json>");
+if (!password || !input || !output || !secretsPath) {
+  console.error("Usage: PLANNER_PASSWORD='...' [SYNC_TOKEN='...'] node scripts/encrypt-data.mjs <program.json> <out.enc.json> <secrets.json>");
   process.exit(1);
 }
+
+const b64 = (u8) => Buffer.from(u8).toString('base64');
+
+const secrets = existsSync(secretsPath) ? JSON.parse(await readFile(secretsPath, 'utf8')) : {};
+secrets.stateKey ||= b64(crypto.getRandomValues(new Uint8Array(32)));
+secrets.sync = {
+  repo: 'QuanHoangDanh/view2026-planner-data',
+  path: 'state.enc.json',
+  branch: 'main',
+  ...secrets.sync,
+};
+if (process.env.SYNC_TOKEN) secrets.sync.token = process.env.SYNC_TOKEN.trim();
+await writeFile(secretsPath, JSON.stringify(secrets, null, 2), { mode: 0o600 });
 
 // Must stay in sync with deriveKey() in assets/app.js.
 const ITERATIONS = 600000;
@@ -24,9 +44,10 @@ const key = await crypto.subtle.deriveKey(
   ['encrypt'],
 );
 
-const plain = JSON.stringify(JSON.parse(await readFile(input, 'utf8')));
+const program = JSON.parse(await readFile(input, 'utf8'));
+program.sync = { stateKey: secrets.stateKey, ...secrets.sync };
+const plain = JSON.stringify(program);
 const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(plain)));
-const b64 = (u8) => Buffer.from(u8).toString('base64');
 
 await writeFile(output, JSON.stringify({ v: 1, kdf: 'PBKDF2-SHA256', iter: ITERATIONS, salt: b64(salt), iv: b64(iv), ct: b64(ct) }));
-console.log(`Encrypted ${plain.length} bytes -> ${output}`);
+console.log(`Encrypted ${plain.length} chars -> ${output} (sync token: ${secrets.sync.token ? 'yes' : 'no'})`);

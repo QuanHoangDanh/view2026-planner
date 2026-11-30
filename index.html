@@ -14,7 +14,7 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="apple-touch-icon" href="icons/icon-180.png">
   <link rel="icon" type="image/png" href="icons/icon-192.png">
-  <link rel="stylesheet" href="assets/style.css?v=1">
+  <link rel="stylesheet" href="assets/style.css?v=2">
 </head>
 <body>
   <div id="login" class="login" hidden>
@@ -53,7 +53,10 @@
           </span>
         </div>
         <nav class="tabs" id="tabs-top"></nav>
-        <button class="icon-btn" data-action="logout" title="Đăng xuất" aria-label="Đăng xuất" id="logout-btn"></button>
+        <div class="topbar-actions">
+          <button class="sync-pill" id="sync-pill" data-action="sync-now" data-s="off" aria-label="Trạng thái đồng bộ"></button>
+          <button class="icon-btn" data-action="logout" title="Đăng xuất" aria-label="Đăng xuất" id="logout-btn"></button>
+        </div>
       </div>
     </header>
     <main id="main" class="container"></main>
@@ -64,6 +67,6 @@
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <input id="import-file" type="file" accept="application/json,.json" hidden>
 
-  <script src="assets/app.js?v=1" defer></script>
+  <script src="assets/app.js?v=2" defer></script>
 </body>
 </html>

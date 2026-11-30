@@ -1,8 +1,13 @@
 'use strict';
 
-const LS_STATE = 'view2026planner:state:v1';
+const LS_UI = 'view2026planner:ui:v1';
+const LS_STATE = 'view2026planner:state:v2';
+const LS_STATE_LEGACY = 'view2026planner:state:v1';
+const LS_SYNC = 'view2026planner:sync:v1';
 const LS_KEY = 'view2026planner:key:v1';
 const DATA_URL = 'assets/data.enc.json';
+const SYNC_DEBOUNCE_MS = 3000;
+const SYNC_POLL_MS = 60000;
 
 const KIND_LABEL = {
   talk: 'Bài giảng',
@@ -50,6 +55,10 @@ const ICONS = {
   eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
   eyeOff: '<path d="M3 3l18 18M10.6 5.1A10 10 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.2 4.2M6.6 6.6C3.8 8.4 2 12 2 12s3.5 7 10 7a9.6 9.6 0 0 0 5.4-1.6"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  cloud: '<path d="M7 18a5 5 0 1 1 1-9.9A6 6 0 0 1 19.5 10 4 4 0 0 1 18 18H7z"/>',
+  cloudOk: '<path d="M7 18a5 5 0 1 1 1-9.9A6 6 0 0 1 19.5 10 4 4 0 0 1 18 18H7z"/><path d="m9.5 13 2 2 3.5-3.5"/>',
+  cloudOff: '<path d="M3 3l18 18M8.5 8.2A5 5 0 0 0 7 18h11M20.6 16.6A4 4 0 0 0 19.5 10 6 6 0 0 0 11 6.3"/>',
+  refresh: '<path d="M20 11a8 8 0 0 0-14.9-3M4 4v4h4M4 13a8 8 0 0 0 14.9 3M20 20v-4h-4"/>',
 };
 
 const icon = (name) =>
@@ -59,7 +68,12 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const b64d = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-const b64e = (u8) => btoa(String.fromCharCode(...u8));
+const b64e = (u8) => {
+  let s = '';
+  for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+  return btoa(s);
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const toMin = (t) => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
 const fmt = (m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
 const norm = (s) => String(s).normalize('NFKC').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd');
@@ -68,38 +82,324 @@ let ENC = null;
 let DATA = null;
 let BY_ID = new Map();
 let DAY_BY_ID = new Map();
-const state = loadState();
+let STATE_KEY = null;
+const state = { selected: new Set(), notes: {}, clock: { sel: {}, note: {} }, ...loadUI() };
 
 /* ------------------------------------------------------------------ */
 /* Persistence                                                         */
 /* ------------------------------------------------------------------ */
 
-function loadState() {
+// UI preferences are not sensitive and are needed before login, so they stay in plain text.
+function loadUI() {
   let s = {};
-  try { s = JSON.parse(localStorage.getItem(LS_STATE)) || {}; } catch { s = {}; }
+  try { s = JSON.parse(localStorage.getItem(LS_UI)) || {}; } catch { s = {}; }
+  if (!s.ui) {
+    try {
+      const legacy = JSON.parse(localStorage.getItem(LS_STATE_LEGACY));
+      if (legacy) s = { ui: legacy.ui, collapsed: legacy.collapsed };
+    } catch { /* ignore */ }
+  }
   return {
-    selected: new Set(s.selected || []),
-    notes: s.notes || {},
     collapsed: s.collapsed || {},
     ui: Object.assign({ view: 'browse', day: 'd1', filter: 'all', q: '', mineMode: 'timeline' }, s.ui || {}, { q: '' }),
   };
 }
 
-function saveState() {
-  const notes = Object.fromEntries(Object.entries(state.notes).filter(([, v]) => v && v.trim()));
-  localStorage.setItem(LS_STATE, JSON.stringify({
-    selected: [...state.selected],
-    notes,
-    collapsed: state.collapsed,
-    ui: { view: state.ui.view, day: state.ui.day, filter: state.ui.filter, mineMode: state.ui.mineMode },
-    savedAt: new Date().toISOString(),
-  }));
+function saveUI() {
+  const { view, day, filter, mineMode } = state.ui;
+  localStorage.setItem(LS_UI, JSON.stringify({ collapsed: state.collapsed, ui: { view, day, filter, mineMode } }));
 }
 
-let saveTimer = 0;
-function saveSoon(done) {
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => { saveState(); done && done(); }, 350);
+// Selections and notes carry a per-item timestamp so edits from several devices merge
+// item by item (last writer wins); deselecting / clearing a note is kept as a tombstone.
+let lastStamp = 0;
+const stamp = () => (lastStamp = Math.max(Date.now(), lastStamp + 1));
+
+function setSelected(id, on) {
+  if (on) state.selected.add(id); else state.selected.delete(id);
+  state.clock.sel[id] = stamp();
+}
+
+function setNote(id, text) {
+  state.notes[id] = text;
+  state.clock.note[id] = stamp();
+}
+
+function toDoc() {
+  const sel = {};
+  for (const [id, t] of Object.entries(state.clock.sel)) sel[id] = [state.selected.has(id) ? 1 : 0, t];
+  const notes = {};
+  for (const [id, t] of Object.entries(state.clock.note)) notes[id] = [state.notes[id] || '', t];
+  return { v: 2, sel, notes };
+}
+
+const wins = (t, v, curT, curV) => t > curT || (t === curT && String(v) > String(curV));
+
+function mergeDoc(doc) {
+  let changed = false;
+  for (const [id, [v, t]] of Object.entries(doc?.sel || {})) {
+    const curT = state.clock.sel[id] || 0;
+    const curV = state.selected.has(id) ? 1 : 0;
+    if (!wins(t, v, curT, curV)) continue;
+    state.clock.sel[id] = t;
+    if (v !== curV) { changed = true; if (v) state.selected.add(id); else state.selected.delete(id); }
+    lastStamp = Math.max(lastStamp, t);
+  }
+  for (const [id, [text, t]] of Object.entries(doc?.notes || {})) {
+    const curT = state.clock.note[id] || 0;
+    const curV = state.notes[id] || '';
+    if (!wins(t, text, curT, curV)) continue;
+    state.clock.note[id] = t;
+    if (text !== curV) { changed = true; state.notes[id] = text; }
+    lastStamp = Math.max(lastStamp, t);
+  }
+  return changed;
+}
+
+function docEqual(a, b) {
+  for (const k of ['sel', 'notes']) {
+    const x = a[k] || {};
+    const y = b[k] || {};
+    for (const id of new Set([...Object.keys(x), ...Object.keys(y)])) {
+      if (!x[id] || !y[id] || x[id][0] !== y[id][0] || x[id][1] !== y[id][1]) return false;
+    }
+  }
+  return true;
+}
+
+async function seal(obj) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, STATE_KEY, new TextEncoder().encode(JSON.stringify(obj))));
+  return { v: 1, alg: 'AES-256-GCM', iv: b64e(iv), ct: b64e(ct) };
+}
+
+async function unseal(blob) {
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64d(blob.iv) }, STATE_KEY, b64d(blob.ct));
+  return JSON.parse(new TextDecoder().decode(pt));
+}
+
+async function saveLocal() {
+  if (!STATE_KEY) return;
+  localStorage.setItem(LS_STATE, JSON.stringify(await seal(toDoc())));
+}
+
+let localTimer = 0;
+function saveLocalSoon(done) {
+  clearTimeout(localTimer);
+  localTimer = setTimeout(() => saveLocal().then(() => done && done()), 300);
+}
+
+async function loadLocal() {
+  const raw = localStorage.getItem(LS_STATE);
+  if (raw) {
+    try { mergeDoc(await unseal(JSON.parse(raw))); } catch { /* sealed with another key */ }
+  }
+  const legacy = localStorage.getItem(LS_STATE_LEGACY);
+  if (legacy) {
+    try {
+      const s = JSON.parse(legacy);
+      const t = Date.parse(s.savedAt) || Date.now();
+      mergeDoc({
+        sel: Object.fromEntries((s.selected || []).map((id) => [id, [1, t]])),
+        notes: Object.fromEntries(Object.entries(s.notes || {}).filter(([, v]) => v && v.trim()).map(([id, v]) => [id, [v, t]])),
+      });
+    } catch { /* ignore broken legacy data */ }
+    await saveLocal();
+    localStorage.removeItem(LS_STATE_LEGACY);
+  }
+}
+
+function dataChanged(onSaved) {
+  saveLocalSoon(onSaved);
+  if (sync.cfg) {
+    sync.pending = true;
+    setSync('pending');
+    scheduleSync(SYNC_DEBOUNCE_MS);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Cloud sync (encrypted file in a private GitHub repo)                */
+/* ------------------------------------------------------------------ */
+
+const sync = { cfg: null, info: {}, sha: null, status: 'off', lastAt: 0, busy: false, again: false, pending: false, timer: 0, poll: 0, error: '' };
+const DEVICE = /iPhone|iPad/.test(navigator.userAgent) ? 'iPhone' : /Android/.test(navigator.userAgent) ? 'Android'
+  : /Windows/.test(navigator.userAgent) ? 'Windows' : /Mac/.test(navigator.userAgent) ? 'Mac' : 'Linux';
+
+async function loadSyncConfig() {
+  let device = null;
+  const raw = localStorage.getItem(LS_SYNC);
+  if (raw) {
+    try { device = await unseal(JSON.parse(raw)); } catch { device = null; }
+  }
+  const base = DATA.sync || {};
+  const info = {
+    repo: base.repo,
+    path: base.path || 'state.enc.json',
+    branch: base.branch || 'main',
+    token: device?.token || base.token || '',
+    source: device?.token ? 'device' : base.token ? 'embedded' : '',
+  };
+  sync.info = info;
+  sync.cfg = info.repo && info.token ? info : null;
+  sync.sha = null;
+}
+
+async function gh(method, body) {
+  const { repo, path, branch, token } = sync.cfg;
+  const url = `https://api.github.com/repos/${repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}`
+    + (method === 'GET' ? `?ref=${encodeURIComponent(branch)}` : '');
+  try {
+    return await fetch(url, {
+      method,
+      cache: 'no-store',
+      headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    const err = new Error('Không có kết nối mạng');
+    err.offline = true;
+    throw err;
+  }
+}
+
+function ghError(res) {
+  const msg = {
+    401: 'Token GitHub không hợp lệ hoặc đã hết hạn (401).',
+    403: 'Token không có quyền ghi vào repo dữ liệu (403).',
+    404: 'Không tìm thấy repo dữ liệu, hoặc token không có quyền truy cập (404).',
+  }[res.status] || `GitHub trả về lỗi ${res.status}.`;
+  return new Error(msg);
+}
+
+async function pullRemote() {
+  const res = await gh('GET');
+  if (res.status === 404) { sync.sha = null; return null; }
+  if (!res.ok) throw ghError(res);
+  const j = await res.json();
+  sync.sha = j.sha;
+  try {
+    return await unseal(JSON.parse(atob(j.content.replace(/\s/g, ''))));
+  } catch {
+    throw new Error('Không giải mã được dữ liệu trên GitHub (khóa không khớp).');
+  }
+}
+
+async function pushRemote(doc) {
+  const body = {
+    message: `sync from ${DEVICE} ${new Date().toISOString()}`,
+    content: btoa(JSON.stringify(await seal(doc))),
+    branch: sync.cfg.branch,
+  };
+  if (sync.sha) body.sha = sync.sha;
+  const res = await gh('PUT', body);
+  if (res.status === 409 || res.status === 422) return false;
+  if (!res.ok) throw ghError(res);
+  sync.sha = (await res.json()).content.sha;
+  return true;
+}
+
+function scheduleSync(delay) {
+  clearTimeout(sync.timer);
+  sync.timer = setTimeout(() => syncNow(), delay);
+}
+
+async function syncNow({ manual = false } = {}) {
+  if (!sync.cfg || !STATE_KEY) {
+    if (manual) toast('Chưa cấu hình đồng bộ – xem tab Ghi chú');
+    return;
+  }
+  if (sync.busy) { sync.again = true; return; }
+  clearTimeout(sync.timer);
+  sync.busy = true;
+  sync.pending = false;
+  setSync('syncing');
+  try {
+    let done = false;
+    for (let attempt = 0; attempt < 4 && !done; attempt++) {
+      const remote = await pullRemote();
+      if (remote && mergeDoc(remote)) {
+        await saveLocal();
+        refreshAfterRemote();
+      }
+      const local = toDoc();
+      done = (remote && docEqual(local, remote)) || await pushRemote(local);
+      if (!done) await sleep(600 * (attempt + 1));
+    }
+    if (!done) throw new Error('Xung đột khi ghi dữ liệu, sẽ thử lại sau.');
+    sync.lastAt = Date.now();
+    sync.error = '';
+    setSync(sync.pending || sync.again ? 'pending' : 'ok');
+    if (manual) toast('Đã đồng bộ');
+  } catch (e) {
+    sync.error = e.message;
+    setSync(e.offline ? 'offline' : 'error');
+    if (manual) toast(e.offline ? 'Đang offline – sẽ tự đồng bộ khi có mạng' : `Lỗi đồng bộ: ${e.message}`);
+  } finally {
+    sync.busy = false;
+    if (sync.again) { sync.again = false; scheduleSync(800); }
+  }
+}
+
+function startSyncLoop() {
+  clearInterval(sync.poll);
+  if (!sync.cfg) return;
+  sync.poll = setInterval(() => { if (!document.hidden) syncNow(); }, SYNC_POLL_MS);
+  syncNow();
+}
+
+function stopSyncLoop() {
+  clearInterval(sync.poll);
+  clearTimeout(sync.timer);
+}
+
+const SYNC_LABEL = {
+  off: ['cloudOff', 'Chỉ lưu trên máy'],
+  pending: ['cloud', 'Chờ đồng bộ'],
+  syncing: ['refresh', 'Đang đồng bộ…'],
+  ok: ['cloudOk', 'Đã đồng bộ'],
+  offline: ['cloudOff', 'Offline'],
+  error: ['alert', 'Lỗi đồng bộ'],
+};
+
+function syncDetail() {
+  const s = sync.status;
+  if (s === 'off') return 'Chưa bật đồng bộ: dữ liệu chỉ lưu (mã hóa) trên thiết bị này.';
+  if (s === 'ok') return `Đã đồng bộ lúc ${new Date(sync.lastAt).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })} với ${sync.cfg.repo}.`;
+  if (s === 'pending') return 'Có thay đổi mới, sẽ tự đồng bộ sau vài giây.';
+  if (s === 'syncing') return 'Đang đồng bộ…';
+  if (s === 'offline') return 'Đang offline. Dữ liệu vẫn lưu trên máy và sẽ tự đồng bộ khi có mạng.';
+  return `Lỗi: ${sync.error}`;
+}
+
+function setSync(status) {
+  sync.status = status;
+  const [ic, label] = SYNC_LABEL[status];
+  const pill = $('#sync-pill');
+  if (pill) {
+    pill.dataset.s = status;
+    pill.innerHTML = `${icon(ic)}<span>${label}</span>`;
+    pill.title = syncDetail();
+  }
+  const line = $('#sync-status');
+  if (line) {
+    line.dataset.s = status;
+    line.innerHTML = `${icon(ic)}<span>${esc(syncDetail())}</span>`;
+  }
+}
+
+let pendingRender = false;
+function refreshAfterRemote() {
+  if (sheetOpen || document.activeElement?.matches?.('textarea.note')) { pendingRender = true; return; }
+  pendingRender = false;
+  if (state.ui.view === 'browse' && $('#list')) {
+    $('#list').innerHTML = browseList();
+    renderTabs();
+    const seg = $('.toolbar .seg');
+    if (seg) seg.outerHTML = dayTabs();
+  } else {
+    render({ keepScroll: true });
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -146,7 +446,7 @@ async function onLogin(e) {
     localStorage.removeItem(LS_KEY);
     sessionStorage.removeItem(LS_KEY);
     ($('#remember').checked ? localStorage : sessionStorage).setItem(LS_KEY, raw);
-    start(data);
+    await start(data);
   } catch (err) {
     $('#login-error').textContent = err && err.name === 'OperationError'
       ? 'Sai mật khẩu, vui lòng thử lại.'
@@ -164,13 +464,22 @@ async function fetchEnc() {
   return res.json();
 }
 
-function logout() {
+async function logout() {
+  clearTimeout(localTimer);
+  await saveLocal();
+  if (sync.pending) await syncNow();
+  stopSyncLoop();
   localStorage.removeItem(LS_KEY);
   sessionStorage.removeItem(LS_KEY);
-  DATA = null;
   closeSheet(true);
+  DATA = null;
+  STATE_KEY = null;
+  sync.cfg = null;
+  state.selected.clear();
+  state.notes = {};
+  state.clock = { sel: {}, note: {} };
   $('#main').innerHTML = '';
-  showLogin('Đã đăng xuất. Ghi chú và lựa chọn vẫn được giữ trên thiết bị này.');
+  showLogin('Đã đăng xuất. Dữ liệu trên máy được giữ ở dạng mã hóa, đăng nhập lại để xem.');
 }
 
 async function boot() {
@@ -216,7 +525,7 @@ async function boot() {
 /* App                                                                 */
 /* ------------------------------------------------------------------ */
 
-function start(data) {
+async function start(data) {
   DATA = data;
   for (const it of data.items) {
     it.s = toMin(it.start);
@@ -225,7 +534,12 @@ function start(data) {
   }
   BY_ID = new Map(data.items.map((i) => [i.id, i]));
   DAY_BY_ID = new Map(data.days.map((d) => [d.id, d]));
-  for (const id of [...state.selected]) if (!BY_ID.get(id)?.selectable) state.selected.delete(id);
+  STATE_KEY = await crypto.subtle.importKey('raw', b64d(data.sync.stateKey), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  state.selected.clear();
+  state.notes = {};
+  state.clock = { sel: {}, note: {} };
+  await loadLocal();
+  await loadSyncConfig();
   if (!DAY_BY_ID.has(state.ui.day)) state.ui.day = data.days[0].id;
   const today = jstNow().date;
   const todayDay = data.days.find((d) => d.date === today);
@@ -234,7 +548,11 @@ function start(data) {
   $('#login').hidden = true;
   $('#app').hidden = false;
   render();
+  setSync(sync.cfg ? 'pending' : 'off');
+  startSyncLoop();
 }
+
+const selectedCount = () => DATA.items.reduce((n, i) => n + (state.selected.has(i.id) ? 1 : 0), 0);
 
 function jstNow() {
   const d = new Date(Date.now() + 9 * 3600e3);
@@ -248,7 +566,7 @@ function isLive(it) {
 }
 
 function renderTabs() {
-  const count = state.selected.size;
+  const count = selectedCount();
   const html = TABS.map((t) => `
     <button class="tab ${state.ui.view === t.id ? 'is-active' : ''}" data-action="tab" data-view="${t.id}">
       ${icon(t.icon)}<span>${t.label}</span>${t.id === 'mine' && count ? `<span class="badge">${count}</span>` : ''}
@@ -263,6 +581,7 @@ function render({ keepScroll = false } = {}) {
   const v = state.ui.view;
   $('#main').innerHTML = v === 'mine' ? viewMine() : v === 'notes' ? viewNotes() : viewBrowse();
   $$('textarea.note', $('#main')).forEach(autosize);
+  setSync(sync.status);
   if (keepScroll) window.scrollTo(0, y);
 }
 
@@ -443,7 +762,7 @@ function blockTitle(b) {
 function viewMine() {
   const day = state.ui.day;
   const blocks = mineBlocks(day);
-  const total = state.selected.size;
+  const total = selectedCount();
   const pairs = [];
   blocks.forEach((b, i) => blocks.slice(i + 1).forEach((o) => { if (overlaps(b, o)) pairs.push([b, o]); }));
 
@@ -601,8 +920,23 @@ function viewNotes() {
     </div>
 
     <div class="panel">
-      <h2>Sao lưu & chuyển thiết bị</h2>
-      <p>Lựa chọn và ghi chú được lưu ngay trên trình duyệt của thiết bị này (không gửi lên server). Để chuyển giữa PC và iPhone: bấm <b>Xuất .json</b> ở máy này, rồi <b>Nhập .json</b> ở máy kia (dữ liệu sẽ được gộp).</p>
+      <h2>Lưu trữ & đồng bộ (mã hóa)</h2>
+      <p class="sync-line" id="sync-status"></p>
+      <p>Lựa chọn và ghi chú được mã hóa <b>AES-256-GCM</b> bằng khóa chỉ mở được sau khi đăng nhập, rồi lưu trên thiết bị này${sync.cfg ? ` và trong repo GitHub riêng tư <b>${esc(sync.cfg.repo)}</b>. Đăng nhập cùng mật khẩu trên PC hay iPhone đều thấy cùng dữ liệu; sửa ở nhiều máy sẽ được gộp theo từng mục` : ''}.</p>
+      <div class="btn-row">
+        <button class="btn btn-primary" data-action="sync-now" ${sync.cfg ? '' : 'disabled'}>${icon('refresh')}Đồng bộ ngay</button>
+      </div>
+      <details class="token-box" ${sync.cfg && sync.info.source !== 'device' ? '' : 'open'}>
+        <summary>Token đồng bộ ${sync.info.source === 'embedded' ? '(đã cấu hình sẵn)' : sync.info.source === 'device' ? '(token riêng của thiết bị này)' : '(chưa có)'}</summary>
+        <p>${sync.info.source === 'embedded' ? 'Chỉ cần khi token cấu hình sẵn hết hạn: dán' : 'Để bật đồng bộ giữa các thiết bị, dán'} fine-grained token GitHub có quyền <b>Contents: Read and write</b> trên repo <b>${esc(sync.info.repo || '')}</b>. Token được lưu mã hóa trên thiết bị này.</p>
+        <form id="token-form" class="token-form">
+          <input id="token-input" type="password" autocomplete="off" placeholder="github_pat_…" spellcheck="false">
+          <button class="btn" type="submit">Lưu token</button>
+        </form>
+        ${sync.info.source === 'device' ? `<button class="btn btn-danger" data-action="clear-token">${icon('trash')}Xóa token riêng của thiết bị</button>` : ''}
+      </details>
+
+      <h3>Sao lưu thủ công</h3>
       <div class="btn-row">
         <button class="btn" data-action="copy-md">${icon('copy')}Sao chép lịch + ghi chú</button>
         <button class="btn" data-action="export-md">${icon('download')}Tải Markdown</button>
@@ -654,21 +988,28 @@ function download(name, text, type) {
 async function importJSON(file) {
   try {
     const data = JSON.parse(await file.text());
+    if (data?.doc?.v === 2) {
+      const changed = mergeDoc(data.doc);
+      dataChanged();
+      render();
+      toast(changed ? 'Đã nhập và gộp dữ liệu' : 'Dữ liệu đã có sẵn, không có gì mới');
+      return;
+    }
     if (!data || (!Array.isArray(data.selected) && typeof data.notes !== 'object')) throw new Error('format');
     let added = 0;
     let notes = 0;
     for (const id of data.selected || []) {
-      if (BY_ID.get(id)?.selectable && !state.selected.has(id)) { state.selected.add(id); added++; }
+      if (BY_ID.get(id)?.selectable && !state.selected.has(id)) { setSelected(id, true); added++; }
     }
     for (const [id, text] of Object.entries(data.notes || {})) {
       if (!BY_ID.has(id) || !String(text).trim()) continue;
       const cur = (state.notes[id] || '').trim();
       const inc = String(text).trim();
       if (cur === inc) continue;
-      state.notes[id] = cur && !cur.includes(inc) ? `${cur}\n---\n${inc}` : inc;
+      setNote(id, cur && !cur.includes(inc) ? `${cur}\n---\n${inc}` : inc);
       notes++;
     }
-    saveState();
+    dataChanged();
     render();
     toast(`Đã nhập: +${added} mục, ${notes} ghi chú`);
   } catch {
@@ -697,6 +1038,7 @@ function closeSheet(fromPop = false) {
   $('#sheet').innerHTML = '';
   document.body.classList.remove('lock');
   if (!fromPop && history.state && history.state.sheet) history.back();
+  pendingRender = false;
   if (DATA) render({ keepScroll: true });
 }
 
@@ -752,8 +1094,8 @@ function toggleSelect(id) {
   const it = BY_ID.get(id);
   if (!it || !it.selectable) return;
   const adding = !state.selected.has(id);
-  if (adding) state.selected.add(id); else state.selected.delete(id);
-  saveState();
+  setSelected(id, adding);
+  dataChanged();
   toast(adding ? `Đã thêm ${id} vào lịch` : `Đã bỏ ${id} khỏi lịch`);
 }
 
@@ -802,27 +1144,27 @@ document.addEventListener('click', (e) => {
   switch (a) {
     case 'tab':
       state.ui.view = el.dataset.view;
-      saveState();
+      saveUI();
       closeSheet();
       render();
       window.scrollTo(0, 0);
       break;
     case 'day':
       state.ui.day = el.dataset.day;
-      saveState();
+      saveUI();
       render();
       window.scrollTo(0, 0);
       break;
     case 'filter':
       state.ui.filter = el.dataset.filter;
-      saveState();
+      saveUI();
       $$('.chip').forEach((c) => c.classList.toggle('is-active', c.dataset.filter === state.ui.filter));
       $('#list').innerHTML = browseList();
       break;
     case 'collapse': {
       const g = el.dataset.group;
       state.collapsed[g] = !state.collapsed[g];
-      saveState();
+      saveUI();
       el.closest('.group').classList.toggle('is-collapsed', state.collapsed[g]);
       el.setAttribute('aria-expanded', String(!state.collapsed[g]));
       break;
@@ -842,11 +1184,20 @@ document.addEventListener('click', (e) => {
       break;
     case 'mine-mode':
       state.ui.mineMode = el.dataset.mode;
-      saveState();
+      saveUI();
       render();
       break;
     case 'logout':
       logout();
+      break;
+    case 'sync-now':
+      if (sync.cfg) syncNow({ manual: true });
+      else { state.ui.view = 'notes'; saveUI(); closeSheet(); render(); window.scrollTo(0, 0); }
+      break;
+    case 'clear-token':
+      localStorage.removeItem(LS_SYNC);
+      loadSyncConfig().then(() => { render({ keepScroll: true }); setSync(sync.cfg ? 'pending' : 'off'); startSyncLoop(); });
+      toast('Đã xóa token riêng của thiết bị');
       break;
     case 'copy-md':
       navigator.clipboard.writeText(buildMarkdown()).then(() => toast('Đã sao chép – dán vào Notes/Slack…'), () => toast('Không sao chép được'));
@@ -855,20 +1206,20 @@ document.addEventListener('click', (e) => {
       download('view2026-lich-cua-toi.md', buildMarkdown(), 'text/markdown');
       break;
     case 'export-json':
-      saveState();
       download(`view2026-planner-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify({
         app: 'view2026-planner', exportedAt: new Date().toISOString(), selected: [...state.selected],
         notes: Object.fromEntries(Object.entries(state.notes).filter(([, v]) => v.trim())),
+        doc: toDoc(),
       }, null, 2), 'application/json');
       break;
     case 'import-json':
       $('#import-file').click();
       break;
     case 'clear-all':
-      if (confirm('Xóa toàn bộ lựa chọn và ghi chú trên thiết bị này?')) {
-        state.selected.clear();
-        state.notes = {};
-        saveState();
+      if (confirm(sync.cfg ? 'Xóa toàn bộ lựa chọn và ghi chú? Thao tác này cũng xóa trên mọi thiết bị đã đồng bộ.' : 'Xóa toàn bộ lựa chọn và ghi chú trên thiết bị này?')) {
+        for (const id of new Set([...state.selected, ...Object.keys(state.clock.sel)])) setSelected(id, false);
+        for (const id of new Set([...Object.keys(state.notes), ...Object.keys(state.clock.note)])) setNote(id, '');
+        dataChanged();
         render();
         toast('Đã xóa');
       }
@@ -887,12 +1238,29 @@ document.addEventListener('input', (e) => {
   }
   if (t.matches('textarea.note')) {
     const id = t.dataset.note;
-    state.notes[id] = t.value;
+    setNote(id, t.value);
     autosize(t);
     const ind = t.nextElementSibling;
     if (ind) ind.textContent = 'Đang lưu…';
-    saveSoon(() => { if (ind) ind.textContent = 'Đã lưu'; });
+    dataChanged(() => { if (ind) ind.textContent = sync.cfg ? 'Đã lưu (mã hóa) · sẽ đồng bộ' : 'Đã lưu (mã hóa)'; });
   }
+});
+
+document.addEventListener('focusout', (e) => {
+  if (e.target.matches?.('textarea.note') && pendingRender) setTimeout(() => { if (pendingRender) refreshAfterRemote(); }, 150);
+});
+
+document.addEventListener('submit', async (e) => {
+  if (e.target.id !== 'token-form') return;
+  e.preventDefault();
+  const token = $('#token-input').value.trim();
+  if (!token) return;
+  localStorage.setItem(LS_SYNC, JSON.stringify(await seal({ token })));
+  await loadSyncConfig();
+  render({ keepScroll: true });
+  setSync('pending');
+  startSyncLoop();
+  toast('Đã lưu token – đang đồng bộ');
 });
 
 $('#import-file').addEventListener('change', (e) => {
@@ -918,7 +1286,18 @@ window.addEventListener('resize', () => {
   }, 150);
 });
 
-window.addEventListener('pagehide', () => { if (DATA) saveState(); });
-document.addEventListener('visibilitychange', () => { if (document.hidden && DATA) saveState(); });
+function flush() {
+  if (!DATA) return;
+  clearTimeout(localTimer);
+  saveLocal();
+  if (sync.pending) syncNow();
+}
+
+window.addEventListener('pagehide', flush);
+window.addEventListener('online', () => { if (DATA) syncNow(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) flush();
+  else if (DATA && sync.cfg && Date.now() - sync.lastAt > 15000) syncNow();
+});
 
 boot();
