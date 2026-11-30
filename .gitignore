@@ -1,0 +1,4 @@
+node_modules/
+*.plain.json
+program.json
+.DS_Store
