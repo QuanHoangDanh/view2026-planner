@@ -335,13 +335,6 @@ svg { width: 18px; height: 18px; flex: none; }
 .sync-line[data-s="offline"] svg { color: var(--warn); }
 .sync-line[data-s="error"] { color: var(--danger); }
 .sync-line[data-s="error"] svg { color: var(--danger); }
-.token-box { margin-top: 12px; border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; }
-.token-box summary { cursor: pointer; font-weight: 600; font-size: 14px; }
-.token-form { display: flex; gap: 8px; margin: 8px 0; }
-.token-form input {
-  flex: 1; min-width: 0; height: 40px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--border);
-  background: var(--surface-2); font-size: 16px;
-}
 .links { margin: 6px 0 0; padding-left: 18px; font-size: 14px; }
 .links li { margin: 4px 0; }
 

@@ -3,11 +3,9 @@
 const LS_UI = 'view2026planner:ui:v1';
 const LS_STATE = 'view2026planner:state:v2';
 const LS_STATE_LEGACY = 'view2026planner:state:v1';
-const LS_SYNC = 'view2026planner:sync:v1';
 const LS_KEY = 'view2026planner:key:v1';
 const DATA_URL = 'assets/data.enc.json';
-const SYNC_DEBOUNCE_MS = 3000;
-const SYNC_POLL_MS = 60000;
+const SYNC_DEBOUNCE_MS = 1500;
 
 const KIND_LABEL = {
   talk: 'Bài giảng',
@@ -73,7 +71,6 @@ const b64e = (u8) => {
   for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
   return btoa(s);
 };
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const toMin = (t) => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
 const fmt = (m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
 const norm = (s) => String(s).normalize('NFKC').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd');
@@ -219,84 +216,106 @@ function dataChanged(onSaved) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Cloud sync (encrypted file in a private GitHub repo)                */
+/* Cloud sync (encrypted document in Firebase Firestore)               */
 /* ------------------------------------------------------------------ */
 
-const sync = { cfg: null, info: {}, sha: null, status: 'off', lastAt: 0, busy: false, again: false, pending: false, timer: 0, poll: 0, error: '' };
+const FIREBASE_SDK = 'https://www.gstatic.com/firebasejs/13.4.0';
+const sync = { cfg: null, fb: null, loading: null, status: 'off', lastAt: 0, busy: false, again: false, pending: false, timer: 0, error: '', queue: Promise.resolve() };
 const DEVICE = /iPhone|iPad/.test(navigator.userAgent) ? 'iPhone' : /Android/.test(navigator.userAgent) ? 'Android'
   : /Windows/.test(navigator.userAgent) ? 'Windows' : /Mac/.test(navigator.userAgent) ? 'Mac' : 'Linux';
 
+class SyncError extends Error {
+  constructor(message, offline = false) {
+    super(message);
+    this.offline = offline;
+  }
+}
+
+function syncError(e) {
+  if (e instanceof SyncError) return e;
+  const code = e?.code || '';
+  if (code === 'unavailable' || code === 'deadline-exceeded') return new SyncError('Không kết nối được tới Firebase.', true);
+  if (code === 'permission-denied') return new SyncError('Firestore từ chối truy cập – kiểm tra lại Rules trong Firebase Console.');
+  if (code === 'not-found') return new SyncError('Chưa tạo Firestore Database trong project Firebase.');
+  return new SyncError(`Firebase báo lỗi${code ? ` (${code})` : ''}: ${e?.message || e}`);
+}
+
+// The document id is derived from the state key, so only someone who can log in knows where the data lives;
+// the Firestore rules allow get/create/update on a known id but never list or delete.
 async function loadSyncConfig() {
-  let device = null;
-  const raw = localStorage.getItem(LS_SYNC);
-  if (raw) {
-    try { device = await unseal(JSON.parse(raw)); } catch { device = null; }
-  }
-  const base = DATA.sync || {};
-  const info = {
-    repo: base.repo,
-    path: base.path || 'state.enc.json',
-    branch: base.branch || 'main',
-    token: device?.token || base.token || '',
-    source: device?.token ? 'device' : base.token ? 'embedded' : '',
-  };
-  sync.info = info;
-  sync.cfg = info.repo && info.token ? info : null;
-  sync.sha = null;
+  const config = DATA.sync?.firebase;
+  if (!config?.apiKey || !config?.projectId) { sync.cfg = null; return; }
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`view2026-planner:${DATA.sync.stateKey}`)));
+  sync.cfg = { config, docId: [...digest].map((b) => b.toString(16).padStart(2, '0')).join('') };
 }
 
-async function gh(method, body) {
-  const { repo, path, branch, token } = sync.cfg;
-  const url = `https://api.github.com/repos/${repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}`
-    + (method === 'GET' ? `?ref=${encodeURIComponent(branch)}` : '');
+async function openRemote(blob) {
   try {
-    return await fetch(url, {
-      method,
-      cache: 'no-store',
-      headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
-      body: body ? JSON.stringify(body) : undefined,
-    });
+    return await unseal(JSON.parse(blob));
   } catch {
-    const err = new Error('Không có kết nối mạng');
-    err.offline = true;
-    throw err;
+    throw new SyncError('Không giải mã được dữ liệu trên Firebase (khóa không khớp).');
   }
 }
 
-function ghError(res) {
-  const msg = {
-    401: 'Token GitHub không hợp lệ hoặc đã hết hạn (401).',
-    403: 'Token không có quyền ghi vào repo dữ liệu (403).',
-    404: 'Không tìm thấy repo dữ liệu, hoặc token không có quyền truy cập (404).',
-  }[res.status] || `GitHub trả về lỗi ${res.status}.`;
-  return new Error(msg);
+function connectFirebase() {
+  if (sync.fb) return Promise.resolve(sync.fb);
+  sync.loading ||= (async () => {
+    let app;
+    let fs;
+    try {
+      [app, fs] = await Promise.all([import(`${FIREBASE_SDK}/firebase-app.js`), import(`${FIREBASE_SDK}/firebase-firestore.js`)]);
+    } catch {
+      throw new SyncError('Không tải được Firebase SDK.', true);
+    }
+    const { emulator, ...config } = sync.cfg.config;
+    const fbApp = app.initializeApp(config, `planner-${Date.now()}`);
+    const db = fs.getFirestore(fbApp);
+    if (emulator) {
+      const [host, port] = emulator.split(':');
+      fs.connectFirestoreEmulator(db, host, Number(port));
+    }
+    const fb = { app: fbApp, db, fs, deleteApp: app.deleteApp, ref: fs.doc(db, 'planner', sync.cfg.docId) };
+    fb.unsub = fs.onSnapshot(fb.ref, { includeMetadataChanges: true },
+      (snap) => { sync.queue = sync.queue.then(() => onRemote(fb, snap)).catch((e) => failSync(syncError(e))); },
+      (e) => { disconnectFirebase(); failSync(syncError(e)); });
+    sync.fb = fb;
+    return fb;
+  })().finally(() => { sync.loading = null; });
+  return sync.loading;
 }
 
-async function pullRemote() {
-  const res = await gh('GET');
-  if (res.status === 404) { sync.sha = null; return null; }
-  if (!res.ok) throw ghError(res);
-  const j = await res.json();
-  sync.sha = j.sha;
-  try {
-    return await unseal(JSON.parse(atob(j.content.replace(/\s/g, ''))));
-  } catch {
-    throw new Error('Không giải mã được dữ liệu trên GitHub (khóa không khớp).');
+function disconnectFirebase() {
+  const fb = sync.fb;
+  sync.fb = null;
+  if (!fb) return;
+  try { fb.unsub(); } catch { /* already stopped */ }
+  fb.deleteApp(fb.app).catch(() => {});
+}
+
+// Realtime listener: changes from other devices arrive here within a second or two.
+async function onRemote(fb, snap) {
+  if (!STATE_KEY || sync.fb !== fb) return;
+  if (snap.metadata.fromCache) {
+    if (!sync.busy) setSync('offline');
+    return;
   }
+  const remote = snap.exists() ? await openRemote(snap.get('blob')) : null;
+  if (remote && mergeDoc(remote)) {
+    await saveLocal();
+    refreshAfterRemote();
+  }
+  sync.lastAt = Date.now();
+  sync.error = '';
+  if (!remote || !docEqual(toDoc(), remote)) {
+    sync.pending = true;
+    scheduleSync(300);
+  }
+  if (!sync.busy) setSync(sync.pending ? 'pending' : 'ok');
 }
 
-async function pushRemote(doc) {
-  const body = {
-    message: `sync from ${DEVICE} ${new Date().toISOString()}`,
-    content: btoa(JSON.stringify(await seal(doc))),
-    branch: sync.cfg.branch,
-  };
-  if (sync.sha) body.sha = sync.sha;
-  const res = await gh('PUT', body);
-  if (res.status === 409 || res.status === 422) return false;
-  if (!res.ok) throw ghError(res);
-  sync.sha = (await res.json()).content.sha;
-  return true;
+function failSync(e) {
+  sync.error = e.message;
+  setSync(e.offline ? 'offline' : 'error');
 }
 
 function scheduleSync(delay) {
@@ -306,7 +325,7 @@ function scheduleSync(delay) {
 
 async function syncNow({ manual = false } = {}) {
   if (!sync.cfg || !STATE_KEY) {
-    if (manual) toast('Chưa cấu hình đồng bộ – xem tab Ghi chú');
+    if (manual) toast('Chưa cấu hình đồng bộ Firebase');
     return;
   }
   if (sync.busy) { sync.again = true; return; }
@@ -315,25 +334,28 @@ async function syncNow({ manual = false } = {}) {
   sync.pending = false;
   setSync('syncing');
   try {
-    let done = false;
-    for (let attempt = 0; attempt < 4 && !done; attempt++) {
-      const remote = await pullRemote();
-      if (remote && mergeDoc(remote)) {
-        await saveLocal();
-        refreshAfterRemote();
-      }
+    const fb = await connectFirebase();
+    let merged = false;
+    // Read-merge-write in a transaction so concurrent writers from two devices never overwrite each other.
+    await fb.fs.runTransaction(fb.db, async (tx) => {
+      const snap = await tx.get(fb.ref);
+      const remote = snap.exists() ? await openRemote(snap.get('blob')) : null;
+      if (remote && mergeDoc(remote)) merged = true;
       const local = toDoc();
-      done = (remote && docEqual(local, remote)) || await pushRemote(local);
-      if (!done) await sleep(600 * (attempt + 1));
+      if (remote && docEqual(local, remote)) return;
+      tx.set(fb.ref, { blob: JSON.stringify(await seal(local)), device: DEVICE, updatedAt: fb.fs.serverTimestamp() });
+    });
+    if (merged) {
+      await saveLocal();
+      refreshAfterRemote();
     }
-    if (!done) throw new Error('Xung đột khi ghi dữ liệu, sẽ thử lại sau.');
     sync.lastAt = Date.now();
     sync.error = '';
     setSync(sync.pending || sync.again ? 'pending' : 'ok');
     if (manual) toast('Đã đồng bộ');
-  } catch (e) {
-    sync.error = e.message;
-    setSync(e.offline ? 'offline' : 'error');
+  } catch (err) {
+    const e = syncError(err);
+    failSync(e);
     if (manual) toast(e.offline ? 'Đang offline – sẽ tự đồng bộ khi có mạng' : `Lỗi đồng bộ: ${e.message}`);
   } finally {
     sync.busy = false;
@@ -341,16 +363,9 @@ async function syncNow({ manual = false } = {}) {
   }
 }
 
-function startSyncLoop() {
-  clearInterval(sync.poll);
-  if (!sync.cfg) return;
-  sync.poll = setInterval(() => { if (!document.hidden) syncNow(); }, SYNC_POLL_MS);
-  syncNow();
-}
-
-function stopSyncLoop() {
-  clearInterval(sync.poll);
+function stopSync() {
   clearTimeout(sync.timer);
+  disconnectFirebase();
 }
 
 const SYNC_LABEL = {
@@ -364,9 +379,9 @@ const SYNC_LABEL = {
 
 function syncDetail() {
   const s = sync.status;
-  if (s === 'off') return 'Chưa bật đồng bộ: dữ liệu chỉ lưu (mã hóa) trên thiết bị này.';
-  if (s === 'ok') return `Đã đồng bộ lúc ${new Date(sync.lastAt).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })} với ${sync.cfg.repo}.`;
-  if (s === 'pending') return 'Có thay đổi mới, sẽ tự đồng bộ sau vài giây.';
+  if (s === 'off') return 'Chưa cấu hình Firebase: dữ liệu chỉ lưu (mã hóa) trên thiết bị này.';
+  if (s === 'ok') return `Đã đồng bộ qua Firebase lúc ${new Date(sync.lastAt).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}. Thay đổi từ máy khác sẽ tự hiện ra.`;
+  if (s === 'pending') return 'Có thay đổi mới, sẽ tự đồng bộ ngay.';
   if (s === 'syncing') return 'Đang đồng bộ…';
   if (s === 'offline') return 'Đang offline. Dữ liệu vẫn lưu trên máy và sẽ tự đồng bộ khi có mạng.';
   return `Lỗi: ${sync.error}`;
@@ -468,7 +483,7 @@ async function logout() {
   clearTimeout(localTimer);
   await saveLocal();
   if (sync.pending) await syncNow();
-  stopSyncLoop();
+  stopSync();
   localStorage.removeItem(LS_KEY);
   sessionStorage.removeItem(LS_KEY);
   closeSheet(true);
@@ -549,7 +564,7 @@ async function start(data) {
   $('#app').hidden = false;
   render();
   setSync(sync.cfg ? 'pending' : 'off');
-  startSyncLoop();
+  syncNow();
 }
 
 const selectedCount = () => DATA.items.reduce((n, i) => n + (state.selected.has(i.id) ? 1 : 0), 0);
@@ -922,19 +937,8 @@ function viewNotes() {
     <div class="panel">
       <h2>Lưu trữ & đồng bộ (mã hóa)</h2>
       <p class="sync-line" id="sync-status"></p>
-      <p>Lựa chọn và ghi chú được mã hóa <b>AES-256-GCM</b> bằng khóa chỉ mở được sau khi đăng nhập, rồi lưu trên thiết bị này${sync.cfg ? ` và trong repo GitHub riêng tư <b>${esc(sync.cfg.repo)}</b>. Đăng nhập cùng mật khẩu trên PC hay iPhone đều thấy cùng dữ liệu; sửa ở nhiều máy sẽ được gộp theo từng mục` : ''}.</p>
-      <div class="btn-row">
-        <button class="btn btn-primary" data-action="sync-now" ${sync.cfg ? '' : 'disabled'}>${icon('refresh')}Đồng bộ ngay</button>
-      </div>
-      <details class="token-box" ${sync.cfg && sync.info.source !== 'device' ? '' : 'open'}>
-        <summary>Token đồng bộ ${sync.info.source === 'embedded' ? '(đã cấu hình sẵn)' : sync.info.source === 'device' ? '(token riêng của thiết bị này)' : '(chưa có)'}</summary>
-        <p>${sync.info.source === 'embedded' ? 'Chỉ cần khi token cấu hình sẵn hết hạn: dán' : 'Để bật đồng bộ giữa các thiết bị, dán'} fine-grained token GitHub có quyền <b>Contents: Read and write</b> trên repo <b>${esc(sync.info.repo || '')}</b>. Token được lưu mã hóa trên thiết bị này.</p>
-        <form id="token-form" class="token-form">
-          <input id="token-input" type="password" autocomplete="off" placeholder="github_pat_…" spellcheck="false">
-          <button class="btn" type="submit">Lưu token</button>
-        </form>
-        ${sync.info.source === 'device' ? `<button class="btn btn-danger" data-action="clear-token">${icon('trash')}Xóa token riêng của thiết bị</button>` : ''}
-      </details>
+      <p>Lựa chọn và ghi chú được mã hóa <b>AES-256-GCM</b> bằng khóa chỉ mở được sau khi đăng nhập, rồi lưu trên thiết bị này${sync.cfg ? ' và trên Firebase. Đăng nhập cùng mật khẩu trên PC hay iPhone đều thấy cùng dữ liệu, thay đổi hiện sang máy kia sau 1–2 giây; sửa ở nhiều máy được gộp theo từng mục' : ''}.</p>
+      ${sync.cfg ? `<div class="btn-row"><button class="btn btn-primary" data-action="sync-now">${icon('refresh')}Đồng bộ ngay</button></div>` : ''}
 
       <h3>Sao lưu thủ công</h3>
       <div class="btn-row">
@@ -1194,11 +1198,6 @@ document.addEventListener('click', (e) => {
       if (sync.cfg) syncNow({ manual: true });
       else { state.ui.view = 'notes'; saveUI(); closeSheet(); render(); window.scrollTo(0, 0); }
       break;
-    case 'clear-token':
-      localStorage.removeItem(LS_SYNC);
-      loadSyncConfig().then(() => { render({ keepScroll: true }); setSync(sync.cfg ? 'pending' : 'off'); startSyncLoop(); });
-      toast('Đã xóa token riêng của thiết bị');
-      break;
     case 'copy-md':
       navigator.clipboard.writeText(buildMarkdown()).then(() => toast('Đã sao chép – dán vào Notes/Slack…'), () => toast('Không sao chép được'));
       break;
@@ -1250,19 +1249,6 @@ document.addEventListener('focusout', (e) => {
   if (e.target.matches?.('textarea.note') && pendingRender) setTimeout(() => { if (pendingRender) refreshAfterRemote(); }, 150);
 });
 
-document.addEventListener('submit', async (e) => {
-  if (e.target.id !== 'token-form') return;
-  e.preventDefault();
-  const token = $('#token-input').value.trim();
-  if (!token) return;
-  localStorage.setItem(LS_SYNC, JSON.stringify(await seal({ token })));
-  await loadSyncConfig();
-  render({ keepScroll: true });
-  setSync('pending');
-  startSyncLoop();
-  toast('Đã lưu token – đang đồng bộ');
-});
-
 $('#import-file').addEventListener('change', (e) => {
   const f = e.target.files[0];
   if (f) importJSON(f);
@@ -1294,7 +1280,7 @@ function flush() {
 }
 
 window.addEventListener('pagehide', flush);
-window.addEventListener('online', () => { if (DATA) syncNow(); });
+window.addEventListener('online', () => { if (DATA && sync.status !== 'ok') syncNow(); });
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) flush();
   else if (DATA && sync.cfg && Date.now() - sync.lastAt > 15000) syncNow();

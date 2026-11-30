@@ -1,9 +1,9 @@
-const CACHE = 'view2026-planner-v2';
+const CACHE = 'view2026-planner-v3';
 const ASSETS = [
   './',
   './index.html',
-  './assets/style.css?v=2',
-  './assets/app.js?v=2',
+  './assets/style.css?v=3',
+  './assets/app.js?v=3',
   './assets/data.enc.json',
   './manifest.webmanifest',
   './icons/icon-180.png',

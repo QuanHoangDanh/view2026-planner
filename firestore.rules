@@ -1,0 +1,13 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /planner/{docId} {
+      allow get: if docId.size() == 64;
+      allow create, update: if docId.size() == 64
+        && request.resource.data.keys().hasOnly(['blob', 'device', 'updatedAt'])
+        && request.resource.data.blob is string
+        && request.resource.data.blob.size() < 500000;
+      allow list, delete: if false;
+    }
+  }
+}
